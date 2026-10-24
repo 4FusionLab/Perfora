@@ -59,7 +59,8 @@ OPERATIONS = [('join', 'Join'), ('cut', 'Cut'), ('intersect', 'Intersect'),
 DIRECTIONS = [('one', 'One Side'), ('two', 'Two Sides'), ('symmetric', 'Symmetric')]
 EXTENTS = [('distance', 'Distance'), ('object', 'To Object'), ('all', 'All')]
 STARTS = [('profile', 'Profile Plane'), ('offset', 'Offset')]
-LAYOUTS = [('staggered', 'Staggered'), ('rows', 'Rectangular'), ('circular', 'Circular')]
+LAYOUTS = [('staggered', 'Staggered'), ('rows', 'Rectangular'), ('circular', 'Circular'), ('path', 'Along Path')]
+PATH_ORIENTATIONS = [('fixed', 'Fixed'), ('tangent', 'Tangent')]
 ORIENTATIONS = [('fixed', 'Fixed'), ('radial', 'Radial'), ('tangential', 'Tangential')]
 PREVIEW_MODES = [('fast', 'Fast'), ('exact', 'Full')]
 
@@ -134,6 +135,23 @@ class Session:
         self.inputs['clip_boundary'].tooltip = ('Trim intersecting holes to the boundary after applying Edge Offset. '
             'Clear this option to keep only complete holes.')
         self.dropdown(pattern, 'layout', 'Distribution', LAYOUTS, icons=True)
+        self.selection(pattern, 'path', 'Path', ['Edges', 'SketchCurves'], 0, 1,
+                       'Select one line, arc, circle, or spline in the Profiles plane and component. '
+                       'Chains and off-plane curves are not supported.')
+        self.inputs['path'].isUseCurrentSelections = False
+        self.number(pattern, 'path_spacing', 'Path Spacing', '8 mm')
+        self.inputs['path_spacing'].tooltip = ('Center spacing measured by arc length. '
+            'Web Thickness is checked at turns, nearby sections, and the closing seam. '
+            'Noncircular holes use conservative enclosing bounds.')
+        self.number(pattern, 'path_start', 'Start Offset', '0 mm')
+        self.number(pattern, 'path_end', 'End Offset', '0 mm')
+        self.number(pattern, 'path_position', 'Position', '0 mm')
+        self.inputs['path_position'].tooltip = ('Additional distance of the first center from Start Offset. '
+            'Offsets measure hole centers, not solid end borders. A closed path uses its curve seam.')
+        self.check(pattern, 'path_reverse', 'Reverse Path', False)
+        self.dropdown(pattern, 'path_orientation', 'Orientation', PATH_ORIENTATIONS)
+        self.inputs['path_orientation'].tooltip = ('Fixed keeps holes parallel to sketch X. '
+            'Tangent follows Path in the chosen direction. Hole Angle adds a rotation.')
         self.selection(pattern, 'center_point', 'Start Point',
                        ['SketchPoints', 'Vertices', 'ConstructionPoints'], 0, 1,
                        'Select a sketch point, vertex, or construction point. Leave empty for the boundary center. '
@@ -221,7 +239,12 @@ class Session:
                                  ('boundary', [('rectangle', 'Rectangle'), ('circle', 'Circle')])):
                 chosen = settings[key] if key == 'shape' else config[key]
                 d[key].listItems.item(next(i for i, (k, _) in enumerate(options) if k == chosen)).isSelected = True
-            d['layout'].listItems.item(2 if settings.get('layout') == 'circular' else (0 if settings['staggered'] else 1)).isSelected = True
+            d['layout'].listItems.item(3 if settings.get('layout') == 'path' else
+                (2 if settings.get('layout') == 'circular' else (0 if settings['staggered'] else 1))).isSelected = True
+            d['path_orientation'].listItems.item(1 if settings.get('path_orientation') == 'tangent' else 0).isSelected = True
+            d['path_reverse'].value = settings.get('path_reverse', False)
+            for key, fallback in (('path_spacing', .8), ('path_start', 0), ('path_end', 0), ('path_position', 0)):
+                d[key].value = settings.get(key, fallback)
             d['orientation'].listItems.item(2 if settings.get('tangential_orientation') else
                 (1 if settings.get('radial_orientation') else 0)).isSelected = True
             d['start_radius'].value = settings.get('start_radius', 0)
@@ -404,7 +427,12 @@ class Session:
             visible('corner_radius', shape == 'voronoi' and d['round_corners'].value)
             visible('layout', shape != 'voronoi')
             circular = shape != 'voronoi' and self.chosen('layout', LAYOUTS) == 'circular'
-            visible('center_point', True)
+            along_path = shape != 'voronoi' and self.chosen('layout', LAYOUTS) == 'path'
+            for identifier in ('path', 'path_spacing', 'path_start', 'path_end', 'path_position', 'path_reverse'):
+                visible(identifier, along_path)
+            visible('path_orientation', along_path and shape != 'circle')
+            for identifier in ('center_point', 'spread_radius', 'grid_angle', 'offset_x', 'offset_y'):
+                visible(identifier, not along_path)
             visible('start_radius', circular)
             visible('orientation', circular and shape != 'circle')
             for identifier, axis in (('offset_x', 'X'), ('offset_y', 'Y')):
@@ -465,6 +493,13 @@ class Session:
         length_id = self.dimension_id(LENGTH_FIELDS, shape)
         required = [size_id, 'gap', 'margin', 'grid_angle', 'offset_x', 'offset_y', 'limit', 'spread_radius']
         circular = shape != 'voronoi' and self.chosen('layout', LAYOUTS) == 'circular'
+        along_path = shape != 'voronoi' and self.chosen('layout', LAYOUTS) == 'path'
+        if along_path:
+            required = [k for k in required if k not in ('grid_angle', 'offset_x', 'offset_y', 'spread_radius')]
+            required += ['path_spacing', 'path_start', 'path_end', 'path_position']
+            if d['path'].selectionCount != 1:
+                raise ValueError('Select one Path in the Profiles plane.')
+            model.path_entity(d['path'].selection(0).entity, model.source_component(source))
         if circular:
             required.append('start_radius')
         if shape not in ('circle', 'voronoi'):
@@ -511,9 +546,10 @@ class Session:
                             slot_length=d[length_id].value if length_id else d[size_id].value,
                             gap=d['gap'].value, margin=d['margin'].value,
                             staggered=shape != 'voronoi' and self.chosen('layout', LAYOUTS) == 'staggered',
-                            grid_angle=d['grid_angle'].value,
+                            grid_angle=d['grid_angle'].value if not along_path else 0,
                             shape_angle=d['shape_angle'].value if shape not in ('circle', 'voronoi') else 0,
-                            offset_x=d['offset_x'].value, offset_y=d['offset_y'].value, limit=d['limit'].value,
+                            offset_x=d['offset_x'].value if not along_path else 0,
+                            offset_y=d['offset_y'].value if not along_path else 0, limit=d['limit'].value,
                             clip_boundary=d['clip_boundary'].value,
                             arm_width=d['arm_width'].value if shape == 'cross' else 0.15,
                             star_ratio=d['star_ratio'].value / 100 if shape == 'star' else 0.45,
@@ -522,17 +558,27 @@ class Session:
                             seed=d['seed'].value if shape == 'voronoi' else 1,
                             corner_radius=d['corner_radius'].value
                                 if shape == 'voronoi' and d['round_corners'].value else 0,
-                            layout='circular' if circular else 'grid',
+                            layout='path' if along_path else ('circular' if circular else 'grid'),
+                            path_spacing=d['path_spacing'].value if along_path else .8,
+                            path_start=d['path_start'].value if along_path else 0,
+                            path_end=d['path_end'].value if along_path else 0,
+                            path_position=d['path_position'].value if along_path else 0,
+                            path_reverse=along_path and d['path_reverse'].value,
+                            path_orientation=self.chosen('path_orientation', PATH_ORIENTATIONS)
+                                if along_path and shape != 'circle' else 'fixed',
                             start_radius=d['start_radius'].value if circular else 0,
-                            spread_radius=d['spread_radius'].value,
+                            spread_radius=d['spread_radius'].value if not along_path else 0,
                             radial_orientation=circular and shape != 'circle' and
                                 self.chosen('orientation', ORIENTATIONS) == 'radial',
                             tangential_orientation=circular and shape != 'circle' and
                                 self.chosen('orientation', ORIENTATIONS) == 'tangential')
         settings.validate()
+        if self.edited_feature:
+            parametric.validate_path_parameters(self.edited_feature, settings)
         config = {
+            'path': d['path'].selection(0).entity if along_path else None,
             'center_point': d['center_point'].selection(0).entity
-                if d['center_point'].selectionCount else None,
+                if not along_path and d['center_point'].selectionCount else None,
             'boundary': boundary,
             'width': d[width_id].value if width_id in required else
                 self.units.evaluateExpression(d[width_id].default_expression, d[width_id].unit),
@@ -578,6 +624,11 @@ class Session:
                 expressions['arm_width'] = '1.5 mm'
             if shape != 'voronoi' or not d['round_corners'].value:
                 expressions['corner_radius'] = '0 mm'
+            # Hidden stale/invalid fields cannot re-enter through model parameters.
+            for key in ('grid_angle', 'offset_x', 'offset_y', 'spread_radius', 'start_radius', 'path_spacing',
+                        'path_start', 'path_end', 'path_position'):
+                if key not in required:
+                    expressions[key] = str(getattr(settings, key)) + (' rad' if key == 'grid_angle' else ' cm')
             config['_expressions'] = expressions
         return source, settings, config
 
@@ -767,6 +818,9 @@ class EditActivate(adsk.core.CommandEventHandler):
                 center = parametric.center_entity(custom)
                 if center is not None:
                     s.inputs['center_point'].addSelection(center)
+                path = parametric.path_dependency(custom, strict=False)
+                if path is not None:
+                    s.inputs['path'].addSelection(path)
                 data = parametric.stored(custom)
                 for i in range(data['body_count']):
                     s.inputs['bodies'].addSelection(custom.dependencies.itemById('body' + str(i)).entity)
